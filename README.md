@@ -15,6 +15,29 @@
 
 ## 功能
 
+- 🧊 **真 3D**(v34 / sw v34;2026-09-29 做完、2026-12-09 接上主線上線;原自稱 v33,跟 10/13 按讚留言那版撞號所以改號;HFP 機・0929-西洋棋CO真3D-家裡 場;規格 `Documents/Codex/2026-09-28/0917-3d-11-3d-3d-3d/work/co-spec-draft.md`(Codex 產);skill `board3d-kit` 第四跑):
+  「3D 立體」從 CSS `rotateX` 斜視的 DOM 換成**真的 WebGL 場景**:桌板 + 64 格 + 32 顆有體積的棋子 + 動物,同一個 renderer / scene / camera。
+  「2D 平面」= 原本的 DOM 棋盤(平放,不再有 CSS 斜視那條路),也是 WebGL 失敗的退路。兩種畫面讀同一個 `state.game`,沒有第二份棋局。
+  ① 底座 `js/board3d.js` **逐字取自 gomoku3d**(含動物讓位 `fitExtra`、`floorY`);three 維持 **r128**(CDN 全域),import map 改指 `js/three-site.js`
+    (先過共用 shim 補 CapsuleGeometry,再把整個全域 THREE 轉成具名匯出;shim 本身不改)。renderer 開 `physicallyCorrectLights`,燈光數值才跟 three 0.177 的 gomoku3d 一樣亮;本站桌燈再調暗 35%(白子過曝)。
+  ② 棋子 `js/pieces3d.js`:LatheGeometry 車床本體 + 零件(兵球頭 / 城堡 6 齒城垛 / 騎士擠出馬頭 / 主教斜槽 / 皇后 8 珠冠 / 國王十字),高度**從幾何量**(兵 0.61 < 城堡 0.69 < 騎士 0.78 < 主教 0.85 < 皇后 0.96 < 國王 1.07 格);
+    騎士馬頭朝棋盤中央(a~d 朝右、e~h 朝左,跟 2D 版同一條)—— 朝對方的話玩家只看得到馬後腦。名牌是 Sprite(永遠正面、不進 raycast),🏷️ 鈕同一個開關。
+  ③ `js/chess3d.js`:`sync()` 每次逐格對帳 app 給的 `game.board()` —— 動畫只是過程,結束位置永遠是引擎的位置(王車易位 / 過路兵 / 升變在結構上畫不錯);
+    剛好「上一次畫的局面 → 走了這一手」才播動畫(`move.before/after` FEN 比對),回看 / 悔棋 / 讀檔直接定位。命中只打棋盤平面,**8×8 以外一律 null**(點盤框不會吸成 a1)。
+    指標:單一手指 + pointer capture,超過 8px = 轉盤(跟 2D 同一套手感:轉盤角度差 / 0.12°·px⁻¹ / 俯仰 0.05°·px⁻¹),第二指 / pointercancel 不落子。
+  ④ AI 與 💡 提示搬進 `ai-worker.js`(同一支 `ai.js`、同樣深度與隨機比率),`js/ai-client.js` 世代守門:悔棋 / 新局 / 讀檔 / 換題 / 續玩 / 改難度 ⇒ `ai.bump()`,
+    在算的 Worker 直接收掉、晚到的回覆丟;請求從 `initialFen`(每日 = 題目 FEN)**完整重播棋譜**(三次重複才判得出);30 秒逾時 / 拋錯 ⇒「AI 暫時無法完成思考，棋局已保留。」+「重試 AI」。
+    思考延遲照舊(至少 thinkTime 才落子)。主執行緒不再有任何同步搜尋。
+  ⑤ 🐾 3D 模式動物坐進同一個場景(`js/opponent3d.js`,座位永遠在相機對面);2D 模式仍用原本的小窗(`js/opponent.js`)。切畫面時換手,同一局的「慶祝過了」一起交接。
+  ⑥ WebGL 不支援 / context lost ⇒「這台裝置暫時無法顯示 3D，已切換為 2D 平面，棋局已保留。」、改畫 DOM 棋盤;偏好仍存 3d(不永久改寫);context 恢復 ⇒ 依權威棋局重建。
+  ⑦ 順手修:`getDisplayedGame()` 回看歷史以前一律從標準開局重播 ⇒ 每日殘局回看畫錯局面;現在從 `initialFen()` 重播。
+  ⚠ **已知取捨(如實寫)**:
+  - 📱 **直向畫布俯角有下限**:34° + (1 − 長寬比) × 40°(最多 +22°;390×844 沉浸約 56°)——直向 34° 格子長寬比只剩 0.56(盤高 181px)。滑桿 / 說明文字顯示**實際**角度並註明「直向自動抬高」,存檔裡你選的角度不改,轉橫向就回來。
+  - 🐾 **正俯視 88° 看不到動物的臉**(相機在正上方,只看得到頭頂 / 手);這個角度不為牠讓位(`PITCH_HIDE` 76°)。
+  - 🐾 **又寬又矮的畫布(長寬比 > 1.6,手機橫向)動物縮成 0.8 倍**:原尺寸要相機退到 1.28 倍才放得下頭,盤高只剩 55%;縮了之後有 / 沒有動物盤高 257 / 258px。
+  - check-fit ④ 舊門檻「盤高 ≥70% 螢幕」是 CSS 時代(動物在右上小窗)的量法;3D 下即使關掉動物,34° 透視也只到 69%。改用規格的判準:盤高 ≥55% + 開 / 關動物盤寬比 ≥0.75(實測 1.0)。
+  - 只在無頭 Edge(SwiftShader)與三種模擬視口驗過,**沒有 iPhone / Android 實機驗收**。
+  驗:npm test(daily 61 / ai 11 / worker 25 / board3d 9 / chess3d-geo 5)全過;browser-check 72/0、check-fit 43/0、check-fold 48/0、**check-3d 66/0**(對線上 v32 跑 ⇒ 0/1 必紅,反例成立)。
 - 📅 **每日殘局**:每天一組 5 題 N 步殺,全世界同一組、由易到難,16 題題庫全部經過電腦數學證明(v11 單題 → v12 一組,2026-08-31)。
   ★ 這是棋類每日殘局的**正本之一**,`3D-Chess` 的每日殘局就是從這裡垂直搬運的。
 - 💡 **AI 提示**:借同一支 `getBestMove` 從玩家這邊算一手(2026-09-01,棋類批次 2/5)。 **2026-09-07 v24 提示品質**(自 3D-Chess v9 搬來):使用者退件「提示叫我吃、吃完被吃回=等價交換」。病因 ①提示借「當前難度」的隨機候選桶(輕鬆=深度 1+52% 隨機);②同分偏好吃子;③depth 3 奇數層 horizon。修法:`ai.js` 葉子前一層吃子/升變用 SEE(swap-list、含 x-ray、直接算在 0x88 `_board` 上,O(1))扣掉「算到底後少賺的」;提示改走 `getHintMove()`:固定高手深度、零隨機、兩段式(先安靜手,吃子要多賺 `HINT_TRADE_MARGIN`=50 才建議);AI 對手仍走 `getBestMove`。測試 `test/ai.mjs`(手工陷阱局面 + 30 隨機中局用獨立裁判驗「不虧、不等價」+ 耗時 <3s)。
@@ -65,16 +88,24 @@
 | 檔 | 用途 |
 |---|---|
 | `index.html` / `styles.css` | 殼層與版面(`#verTag` 版本簡歷在 index.html) |
-| `app.js` | 接線、3D 棋盤、對局流程 |
+| `app.js` | 唯一的棋局(`state.game`)、UI 接線、對局流程、2D DOM 棋盤;3D 只交快照給 chess3d |
+| `js/chess3d.js` | 真 3D 棋盤:64 格磚 / 盤緣座標 / 高亮 / 棋子逐格對帳與動畫 / 指標手勢 / context lost / 驗收用 `summary()` `boardScreenBox()` `measuredPitch()` |
+| `js/board3d.js` | 平面棋盤 3D 底座(桌 / 燈 / 相機取景 / 點到哪一格),**逐字取自 gomoku3d,不要在這裡改** |
+| `js/pieces3d.js` | 六種立體棋子幾何 + 名牌 Sprite;高度表從幾何量 |
+| `js/three-site.js` | import map 的 `three` 入口:過共用 shim 後把全域 r128 整包轉成具名匯出 |
+| `js/opponent3d.js` | 3D 模式的動物(坐進同一個場景、相機讓位、probe) |
+| `ai-worker.js` / `js/ai-client.js` | AI 與提示的背景執行緒 / 主執行緒端派工(世代守門、逾時、重試) |
 | `view-kit.js` | 六站共用「視角工具列」(預設三段/兩條滑桿/換邊/重置),**逐字複製自 skill board3d-kit/assets,不要在這裡改** |
-| `ai.js` | AI(`getBestMove`,提示也借它) |
+| `ai.js` | AI(`getBestMove` / `getHintMove`);v34 起只在 Worker 裡跑 |
 | `puzzles.js` | 每日殘局題庫(16 題,含證明步數) |
 | `vendor/chess.js` | 規則引擎(不要改成 CDN,離線要能玩) |
 | `js/animals.js` `js/voice.js` `js/three-shim.js` | 🐾 動物引擎 / 🗣 人聲 runtime / 全域 THREE→ESM shim(與 skill animal-opponent-kit/assets **同一份,不要在這裡改**;browser-check 逐位元對賬) |
-| `js/opponent.js` `js/voicePhrases.js` | 本站的動物接線(透明小窗 / 量投影框放哪 / 小窗相機 / 反應 / 閒聊 / probe)與四隻的唸稿;`scripts/gen-voice.mjs` 烤 mp3 → `voice/`(npm run voice) |
-| `sw.js` | Service Worker,`CACHE_NAME = "3d-chess-co-v33"`(改殼層檔必 +1;**名單/退路不可有 index.html,只認 `./`**;跨站請求(hfpc-feedback 等)一律不進快取,只有同源走 cache-first(1013);verTag 版本簡歷同步改,v13=AI 提示、v14=統計、v15=?daily、v16=手機不溢出、v17=棋子 SVG 重畫、v18=手機放大鈕、v19=3D 旋轉修正、v20=AI 提速、v21=棋名改主教/城堡/騎士、v22=棋名牌+拖曳方向/轉速、v23=題庫題名改城堡/騎士(兩站同步、v24=提示不建議等價交換(SEE+半兵門檻)、v25=版本簡歷可收合(別場 0907 批次)、v26=收起選單(棋盤上方 ▼/▲ 鈕,0914)、v27=fit-play、v28=SW index.html 地雷、v29=拖曳不 LAG、v30=view-kit、v31=🐾 動物對手(0928)、v32=🎲 執子 + 擲骰(0929)、v33=👍 按讚+兩種留言(like-comment-kit,1013))) |
+| `js/opponent.js` `js/voicePhrases.js` | 2D 模式的動物接線(透明小窗 / 量投影框放哪 / 小窗相機 / 反應 / 閒聊 / probe)與四隻的唸稿;`scripts/gen-voice.mjs` 烤 mp3 → `voice/`(npm run voice) |
+| `sw.js` | Service Worker,`CACHE_NAME = "3d-chess-co-v34"`(改殼層檔必 +1;**名單/退路不可有 index.html,只認 `./`**;跨站請求(hfpc-feedback 等)一律不進快取,只有同源走 cache-first(1013);verTag 版本簡歷同步改,v13=AI 提示、v14=統計、v15=?daily、v16=手機不溢出、v17=棋子 SVG 重畫、v18=手機放大鈕、v19=3D 旋轉修正、v20=AI 提速、v21=棋名改主教/城堡/騎士、v22=棋名牌+拖曳方向/轉速、v23=題庫題名改城堡/騎士(兩站同步、v24=提示不建議等價交換(SEE+半兵門檻)、v25=版本簡歷可收合(別場 0907 批次)、v26=收起選單(棋盤上方 ▼/▲ 鈕,0914)、v27=fit-play、v28=SW index.html 地雷、v29=拖曳不 LAG、v30=view-kit、v31=🐾 動物對手(0928)、v32=🎲 執子 + 擲骰(0929)、v33=👍 按讚+兩種留言(like-comment-kit,1013)、v34=🧊 真 3D(0929 做、1209 接上主線)) |
 | `manifest.webmanifest` / `assets/` | PWA 與圖示 |
 | `test/daily.mjs` / `test/ai.mjs` | `npm test`:每日殘局資料檢查 + 提示品質/AI 可走 |
+| `test/worker.mjs` / `test/board3d.test.mjs` / `test/chess3d-geo.mjs` | Worker 契約與世代守門(含反例)/ 底座取景(skill 原測試)/ 64 格映射、方位、取景含動物讓位、棋子有體積 |
+| `scripts/check-3d.mjs` | 真 3D 真瀏覽器驗收(真指標點格、拖曳、特殊棋步畫面 = 引擎、2D↔3D、v31 存檔、Worker 作廢、context lost、無 WebGL、手機觸控、離線重載) |
 | `scripts/browser-check.mjs` | 真瀏覽器冒煙檢查(playwright-core + 系統 Edge/Chrome) |
 | `scripts/check-fold.mjs` | 「▼ 收起選單」真點擊驗收:桌機 1200×800 + 手機直向 390×844 各一輪(鈕看得見/面板 offsetParent 變 null/棋盤不變小/再按展開/reload 記得住/零 pageerror) |
 
@@ -83,8 +114,11 @@
 ```bash
 npm install
 npm run serve          # py -m http.server 4174;直接雙擊 index.html 會讓 SW 失效
-npm test               # node test/daily.mjs && node test/ai.mjs
-node scripts/browser-check.mjs
+npm test               # daily / ai / worker / board3d / chess3d-geo
+# 三支(+ check-3d)一律顯式打 4174,別測錯站
+CHECK_URL=http://localhost:4174 node scripts/browser-check.mjs
+CHECK_URL=http://localhost:4174 node scripts/check-fit.mjs
+CHECK_URL=http://localhost:4174 node scripts/check-3d.mjs    # SHOT_DIR=<資料夾> 另存 0°/90°/180° 側視截圖
 node scripts/check-fold.mjs                                   # 收起選單驗收;預設打 localhost:4174(先 npm run serve)
 CHECK_URL=https://3dchesscodex.pages.dev node scripts/check-fold.mjs   # 部署後對線上再跑一次
 ```

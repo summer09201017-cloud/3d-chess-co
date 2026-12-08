@@ -32,7 +32,7 @@ const snap = (page) => page.evaluate(() => {
   return {
     body: document.body.className, vw: innerWidth, vh: innerHeight,
     scrollH: document.documentElement.scrollHeight,
-    board: r("#board"), status: r("#statusText"), hero: r(".hero-card"), controls: r("#controlColumn"), toolbar: r(".board-toolbar"),
+    board: window.__chess && window.__chess.use3d && window.__chess.use3d() ? window.__chess.scene.boardScreenBox() : r("#board"), /* v34:3D 量盤框四角的投影 */ status: r("#statusText"), hero: r(".hero-card"), controls: r("#controlColumn"), toolbar: r(".board-toolbar"),
     fullVis: fixedVis("#mfsFull"), exitVis: fixedVis("#mfsExit"), toolsVis: fixedVis("#toolsToggleButton"),
     chipsVisible: [...document.querySelectorAll(".board-toolbar button")].filter((b) => { const x = b.getBoundingClientRect(); return x.width > 0 && x.top >= 0 && x.bottom <= innerHeight; }).length,
     menuChip: r("#playMenuButton"),
@@ -40,7 +40,7 @@ const snap = (page) => page.evaluate(() => {
 });
 /* v28:拖曳 LAG 量法 —— 在頁面內派 30 個 pointermove 給棋盤,量 handler 總耗時(v27 沉浸時 2.6~3.0 秒,直向 2ms) */
 const dragCost = (page) => page.evaluate(() => {
-  const scene = document.getElementById("boardScene"); const r = document.getElementById("board").getBoundingClientRect();
+  const scene = window.__chess && window.__chess.use3d && window.__chess.use3d() ? document.getElementById("boardCanvas") : document.getElementById("boardScene"); const r = (window.__chess && window.__chess.use3d && window.__chess.use3d() ? window.__chess.scene.boardScreenBox() : document.getElementById("board").getBoundingClientRect());
   const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
   const ev = (type, x, y) => new PointerEvent(type, { clientX: x, clientY: y, pointerId: 9, pointerType: "touch", isPrimary: true, bubbles: true, button: 0 });
   scene.dispatchEvent(ev("pointerdown", cx, cy + 60));
@@ -52,7 +52,7 @@ const dragCost = (page) => page.evaluate(() => {
 });
 /* v28:轉盤式旋轉 —— 抓近端(中心下方)往右拖 ⇒ 角度減;抓遠端(中心上方)往右拖 ⇒ 角度增(遠端跟著手指往右) */
 const dragRotate = async (page, dyFromCenter) => {
-  const c = await page.evaluate(() => { const r = document.getElementById("board").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  const c = await page.evaluate(() => { const r = (window.__chess && window.__chess.use3d && window.__chess.use3d() ? window.__chess.scene.boardScreenBox() : document.getElementById("board").getBoundingClientRect()); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
   const before = await page.evaluate(() => window.__chess.state.cameraRotation);
   await page.mouse.move(c.x, c.y + dyFromCenter); await page.mouse.down();
   for (let i = 1; i <= 8; i++) await page.mouse.move(c.x + i * 10, c.y + dyFromCenter);
@@ -70,7 +70,7 @@ const settleBoard = async (page) => {
   await page.waitForTimeout(700);   // 進真全螢幕那一下 headless 會先停一拍再跑 transition:先等它開始動,再等它停
   for (let i = 0; i < 20; i++) {
     await page.waitForTimeout(150);
-    const now = await page.evaluate(() => { const r = document.getElementById("board").getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(","); });
+    const now = await page.evaluate(() => { const r = (window.__chess && window.__chess.use3d && window.__chess.use3d() ? window.__chess.scene.boardScreenBox() : document.getElementById("board").getBoundingClientRect()); return [r.x, r.y, r.width, r.height].map(Math.round).join(","); });
     if (now === last) return;
     last = now;
   }
@@ -131,7 +131,20 @@ console.log("── 手機橫向 844×390 ──");
   let s = await snap(page);
   ok(s.body.includes("fit-play") && !s.body.includes("immersive"), "④ 轉橫向不用按鈕就自動滿版(fit-play)", s.body);
   ok(inView(s.board, s), "④ 棋盤投影框整個在畫面內(以前頂端在 y=346/390)", JSON.stringify(s.board));
-  ok(s.board && s.board.h >= s.vh * 0.7, "④ 棋盤投影高 ≥ 70% 螢幕", `${s.board?.h}/${s.vh}`);
+  /* v34 真 3D:舊門檻「盤高 ≥70% 螢幕」是 CSS 斜視時代量的(動物住在右上角小窗,不佔盤的位子)。
+     3D 的動物坐在盤的遠端、同一個相機裡 ⇒ 改用規格(co-spec 第 6 節)的判準:盤高 ≥55% 螢幕 + 開 / 關動物的盤寬比 ≥ 0.75
+     (相機為動物最多退 1.28 倍)。★ 先等動物真的坐下再量 —— 只等 700ms 會量到「動物還沒載入」的盤(假綠)。 */
+  const gl = await page.evaluate(() => window.__chess.use3d());
+  if (gl) {
+    await page.waitForFunction(() => window.__chess.pet && window.__chess.pet.on && window.__chess.pet.figure, null, { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(300);
+    s = await snap(page);
+    const offW = await page.evaluate(async () => { const c = window.__chess; c.pet.setMode("off"); await new Promise((r) => setTimeout(r, 250)); const w = c.scene.boardScreenBox().w; c.pet.setMode("voice"); await new Promise((r) => setTimeout(r, 250)); return w; });
+    ok(s.board && s.board.h >= s.vh * 0.55, "④ 棋盤投影高 ≥ 55% 螢幕(動物坐在對面)", `${s.board?.h}/${s.vh}`);
+    ok(s.board && s.board.w >= offW * 0.75, "④ 為動物讓位後盤寬 ≥ 關動物時的 0.75 倍", `${s.board?.w} vs 關動物 ${offW}(${(s.board?.w / offW).toFixed(2)})`);
+  } else {
+    ok(s.board && s.board.h >= s.vh * 0.7, "④ 棋盤投影高 ≥ 70% 螢幕", `${s.board?.h}/${s.vh}`);
+  }
   ok(s.toolbar && s.toolbar.x >= s.vw - 140, "④ 工具列直排在右欄", JSON.stringify(s.toolbar));
   ok(s.chipsVisible >= 6, "④ 右欄至少 6 顆鈕在畫面內(其餘可捲)", String(s.chipsVisible));
   ok(s.scrollH <= s.vh + 2, "④ 整頁一屏、不用捲", `${s.scrollH} vs ${s.vh}`);

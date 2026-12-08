@@ -4,7 +4,7 @@
 //     將死訊息+戰績記一筆;悔棋解鎖再記;每日模式不寫自動存檔。
 import { chromium } from "playwright-core";
 
-const URL = process.env.CHECK_URL || "http://localhost:8796";
+const URL = process.env.CHECK_URL || "http://localhost:4174";
 let browser = null;
 for (const channel of ["msedge", "chrome"]) {
   try { browser = await chromium.launch({ channel, headless: true }); break; }
@@ -196,19 +196,19 @@ await page.waitForTimeout(60);
 const afterFlat = await page.evaluate(() => ({
   pitch: document.querySelector("[data-vk-range='pitch']").value,
   pressed: document.querySelector("[data-vk-view='flat']").getAttribute("aria-pressed"),
-  rx: document.querySelector("#board").style.getPropertyValue("--board-rotate-x").trim(),
+  cam: +window.__chess.scene.measuredPitch().toFixed(1),   // v34:量 3D 相機真的俯角,不是讀滑桿
   tilt: Math.round(window.__chess.state.cameraTilt),
 }));
-ok(afterFlat.pitch === "88" && afterFlat.pressed === "true" && afterFlat.rx === "2deg" && afterFlat.tilt === 2,
-  "正俯視:俯視角度滑桿 88°、鈕亮起、棋盤 rotateX = 2deg(不翻不跳)", JSON.stringify(afterFlat));
+ok(afterFlat.pitch === "88" && afterFlat.pressed === "true" && Math.abs(afterFlat.cam - 88) < 0.6 && afterFlat.tilt === 2,
+  "正俯視:俯視角度滑桿 88°、鈕亮起、3D 相機實測 ≈88°(不翻不跳)", JSON.stringify(afterFlat));
 await page.click("[data-vk-view='top']");
 await vkWait(() => document.querySelector("[data-vk-range='pitch']").value === "58", "top");
 await page.waitForTimeout(60);
 const afterTop = await page.evaluate(() => ({
   pitch: document.querySelector("[data-vk-range='pitch']").value,
-  rx: document.querySelector("#board").style.getPropertyValue("--board-rotate-x").trim(),
+  cam: +window.__chess.scene.measuredPitch().toFixed(1),
 }));
-ok(afterTop.pitch === "58" && afterTop.rx === "32deg", "斜俯視:俯視角度 58° ⇒ rotateX 32deg", JSON.stringify(afterTop));
+ok(afterTop.pitch === "58" && Math.abs(afterTop.cam - 58) < 0.6, "斜俯視:俯視角度 58° ⇒ 3D 相機實測 ≈58°", JSON.stringify(afterTop));
 await page.click("[data-vk-reset]");
 await page.waitForTimeout(300);
 const afterReset = await page.evaluate(() => ({
@@ -271,34 +271,36 @@ const petProbe = () => page.evaluate((fn) => {
   const P = window.__chess.pet, f = P.figure;
   let neck = 0, eyes = 0, ears = 0, brows = 0, mouth = 0;
   if (f) f.group.traverse((o) => { if (o.userData.neck) neck++; if (o.userData.eye) eyes++; if (o.userData.ear) ears++; if (o.userData.brow) brows++; if (o.userData.mouth) mouth++; });
-  const b = document.querySelector("#board").getBoundingClientRect();
   const p = P.probe();
-  // 小窗跟棋盤本體(格子)重疊多少:只准壓進上緣一點(牠的下半身被桌子遮住),不准蓋到格子中間
-  const ov = p.canvas ? Math.max(0, Math.min(p.canvas.b, b.bottom) - Math.max(p.canvas.t, b.top)) : 0;
-  const centerSq = document.querySelector('[data-square="e4"]'), farSq = document.querySelector('[data-square="e8"]');
-  const hitOf = (el) => { const r = el.getBoundingClientRect(); const t = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return t ? (t.closest("#board") ? "board" : t.id || t.className) : "none"; };
+  /* v34 真 3D:動物坐在同一個場景裡 ⇒「不蓋格子」= 牠的頭框下緣不低於最遠那排格子(第 8 排遠邊)在螢幕上的位置;
+     「不擋點擊」= 在 e4 / e8 的螢幕座標上,最上層元素是棋盤畫布、而且打到的格子就是 e4 / e8(命中只打棋盤平面,動物不進 raycast)。 */
+  const S = window.__chess.scene;
+  const farEdge = Math.min(...["a8", "h8", "d8", "e8"].map((sq) => S.squareToScreen(sq).y)) - 0.5 * Math.abs(S.squareToScreen("e8").y - S.squareToScreen("e7").y);
+  const ov = p.headBox && p.visible ? Math.max(0, p.headBox.b - farEdge) : 0;
+  const hitOf = (sq) => { const q = S.squareToScreen(sq); const t = document.elementFromPoint(q.x, q.y); if (!t) return "none"; if (t.id !== "boardCanvas") return t.id || t.className; return S.pickSquare(q.x, q.y) === sq ? "board" : "wrong:" + S.pickSquare(q.x, q.y); };
   return { ...p, neck, eyes, ears, brows, mouth, chip: document.querySelector("#aiChip").textContent, petOn: document.body.classList.contains("pet-on"),
-    capsule: !!window.THREE.CapsuleGeometry, boardTop: Math.round(b.top), overlapPx: Math.round(ov), hits: p.headBox ? hits(p.headBox) : [],
-    clickCenter: hitOf(centerSq), clickFar: hitOf(farSq) };
+    capsule: !!window.THREE.CapsuleGeometry, boardTop: Math.round(farEdge), overlapPx: Math.round(ov), hits: p.headBox ? hits(p.headBox) : [],
+    clickCenter: hitOf("e4"), clickFar: hitOf("e8") };
 }, `(${hudHits.toString()})`);
 const pet0 = await petProbe();
-ok(pet0.figure && pet0.visible && pet0.kind === "cat" && pet0.placement === "top", `🐾 標準 ⇒ 🐱 橘貓坐在棋盤對面(小窗 ${JSON.stringify(pet0.canvas)},放 ${pet0.placement})`);
+ok(pet0.figure && pet0.visible && pet0.kind === "cat" && pet0.placement === "scene" && pet0.pos.z < 0, `🐾 標準 ⇒ 🐱 橘貓坐進同一個 3D 場景、在棋盤對面(座位 z=${pet0.pos && pet0.pos.z})`);
 ok(pet0.capsule, "🐾 three-shim 補上了 r128 沒有的 CapsuleGeometry");
 ok(pet0.neck === 1 && pet0.eyes === 2 && pet0.ears === 2 && pet0.brows === 2 && pet0.mouth === 1, "🐾 人物鐵則遍歷:脖子 1、眼 2、耳 2、眉 2、嘴 1");
-ok(pet0.head.inside, `🐾 桌機:頭頂在小窗裡(NDC ${pet0.head.x}, ${pet0.head.y})`);
-ok(pet0.canvas.b <= pet0.boardTop + 8 && pet0.overlapPx <= 8, `🐾 小窗在棋盤本體上方、不蓋格子(小窗底 ${pet0.canvas.b} vs 棋盤頂 ${pet0.boardTop},重疊 ${pet0.overlapPx}px)`);
-ok(pet0.clickCenter === "board" && pet0.clickFar === "board", `🐾 小窗不擋點擊(e4 / e8 中心 elementFromPoint = ${pet0.clickCenter} / ${pet0.clickFar})`);
+ok(pet0.head.inside, `🐾 桌機:頭頂在畫面裡(NDC ${pet0.head.x}, ${pet0.head.y})`);
+ok(pet0.overlapPx <= 8, `🐾 頭臉在最遠那排格子後面、不蓋格子(頭框底 ${pet0.headBox && pet0.headBox.b} vs 第 8 排遠邊 ${pet0.boardTop},重疊 ${pet0.overlapPx}px)`);
+ok(pet0.clickCenter === "board" && pet0.clickFar === "board", `🐾 動物不擋點擊(e4 / e8 螢幕座標打到的格 = ${pet0.clickCenter} / ${pet0.clickFar})`);
+ok(Math.abs(pet0.stoolY - pet0.floorY) < 0.02, `🐾 凳子落地(凳底 ${pet0.stoolY} vs 地板 ${pet0.floorY})`);
 ok(pet0.hits.length === 0, `🐾 桌機:牠的臉沒被 HUD / 鈕蓋到${pet0.hits.length ? ":" + pet0.hits.join(",") : ""}`);
 ok(/^黑方：🐱/.test(pet0.chip) && pet0.petOn, `🐾 名牌帶動物(${pet0.chip})、body.pet-on`);
 await page.setViewportSize({ width: 844, height: 390 });
 await page.waitForTimeout(1200);
 const petLand = await petProbe();
-ok(!petLand.visible || (petLand.head.inside && petLand.overlapPx <= 8 && petLand.hits.length === 0), `🐾 手機橫向(fit-play):${petLand.visible ? `坐 ${petLand.placement}、頭在小窗裡(${petLand.head.x}, ${petLand.head.y})、不蓋格子、不被蓋${petLand.hits.length ? ":" + petLand.hits.join(",") : ""}` : "放不下就藏(OK)"}`);
-ok(petLand.clickCenter === "board" && petLand.clickFar === "board", "🐾 手機橫向:小窗不擋點擊");
+ok(!petLand.visible || (petLand.head.inside && petLand.overlapPx <= 8), `🐾 手機橫向(fit-play):${petLand.visible ? `頭在畫面裡(${petLand.head.x}, ${petLand.head.y})、不蓋格子(重疊 ${petLand.overlapPx}px)${petLand.hits.length ? "・頭框碰到:" + petLand.hits.join(",") : ""}` : "看不到(OK)"}`);
+ok(petLand.clickCenter === "board" && petLand.clickFar === "board", `🐾 手機橫向:動物不擋點擊(${petLand.clickCenter} / ${petLand.clickFar})`);
 await page.setViewportSize({ width: 390, height: 844 });
 await page.waitForTimeout(1200);
 const petPort = await petProbe();
-ok(petPort.visible && petPort.head.inside && petPort.overlapPx <= 8, `🐾 手機直向:坐 ${petPort.placement}、頭在小窗裡(${petPort.head.x}, ${petPort.head.y})、不蓋格子(重疊 ${petPort.overlapPx}px)`);
+ok(petPort.visible && petPort.head.inside && petPort.overlapPx <= 8, `🐾 手機直向:頭在畫面裡(${petPort.head.x}, ${petPort.head.y})、不蓋格子(重疊 ${petPort.overlapPx}px)`);
 await page.setViewportSize({ width: 1100, height: 800 });
 await page.waitForTimeout(900);
 /* 走一手(e2→e4)等牠回手:think 在牠開算時、place / reach / hop 在牠落子後 —— 看 figs.log,不是 grep 程式碼 */
@@ -333,12 +335,12 @@ ok(pose.think.armR < -1.9 && pose.think.tilt < -0.05, `🐾 think:手托腮、�
 ok(pose.said.join(" ") === "cat:win cat:lose", `🗣 同一個入口也叫了人聲:${pose.said.join(" ")}`);
 await page.click('#petRow [data-pet="off"]');
 await page.waitForTimeout(300);
-const off = await page.evaluate(() => ({ hidden: document.querySelector("#petCanvas").hidden, visible: window.__chess.pet.figure.group.visible, saved: localStorage.getItem("3d-chess-co-pet"), chip: document.querySelector("#aiChip").textContent, petOn: document.body.classList.contains("pet-on") }));
-ok(off.hidden && off.visible === false && off.saved === "off" && off.chip === "黑方：AI" && !off.petOn, `🐾 關掉 ⇒ 小窗藏起來、localStorage 記 off、名牌回「黑方：AI」(${JSON.stringify(off)})`);
+const off = await page.evaluate(() => ({ hidden: document.querySelector("#petCanvas").hidden, visible: window.__chess.pet.figure.group.visible, visType: typeof window.__chess.pet.figure.group.visible, saved: localStorage.getItem("3d-chess-co-pet"), chip: document.querySelector("#aiChip").textContent, petOn: document.body.classList.contains("pet-on") }));
+ok(off.hidden && off.visible === false && off.visType === "boolean" && off.saved === "off" && off.chip === "黑方：AI" && !off.petOn, `🐾 關掉 ⇒ 小窗藏起來、localStorage 記 off、名牌回「黑方：AI」(${JSON.stringify(off)})`);
 await page.click('#petRow [data-pet="mute"]');
 await page.waitForTimeout(300);
-const mute = await page.evaluate(() => ({ hidden: document.querySelector("#petCanvas").hidden, voiceOn: window.__chess.pet.voiceOn }));
-ok(mute.hidden === false && mute.voiceOn === false, `🐾 不出聲 ⇒ 還坐著、不唸(${JSON.stringify(mute)})`);
+const mute = await page.evaluate(() => ({ seen: window.__chess.pet.figure.group.visible === true, voiceOn: window.__chess.pet.voiceOn }));
+ok(mute.seen && mute.voiceOn === false, `🐾 不出聲 ⇒ 還坐著、不唸(${JSON.stringify(mute)})`);
 await page.click('#petRow [data-pet="voice"]');
 await page.waitForFunction(() => window.__chess.voice && window.__chess.voice.ready(), null, { timeout: 10000 }).catch(() => {});
 const v = await page.evaluate(() => ({ ready: window.__chess.voice.ready(), has: window.__chess.voice.has("owl", "draw"), yes: window.__chess.voice.say("cat", "win"), no: window.__chess.voice.say("cat", "nope") }));

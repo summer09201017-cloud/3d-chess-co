@@ -5,14 +5,16 @@
   "type": "module",
   "scripts": {
     "serve": "py -m http.server 4174",
-    "test": "node test/daily.mjs && node test/ai.mjs",
-    "voice": "node scripts/gen-voice.mjs --phrases js/voicePhrases.js --out voice --sw sw.js"
+    "test": "node test/daily.mjs && node test/ai.mjs && node test/worker.mjs && node test/board3d.test.mjs && node test/chess3d-geo.mjs",
+    "voice": "node scripts/gen-voice.mjs --phrases js/voicePhrases.js --out voice --sw sw.js",
+    "check:3d": "node scripts/check-3d.mjs"
   },
   "dependencies": {
     "chess.js": "^1.4.0"
   },
   "devDependencies": {
     "msedge-tts": "^2.0.8",
-    "playwright-core": "^1.62.1"
+    "playwright-core": "^1.62.1",
+    "three": "^0.128.0"
   }
 }

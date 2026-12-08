@@ -1,5 +1,7 @@
 import { Chess } from "./vendor/chess.js";
-import { DIFFICULTY_PRESETS, getBestMove, getHintMove } from "./ai.js";
+/* v34:搜尋(getBestMove / getHintMove)搬進 ai-worker.js,主執行緒只拿難度表 —— 3D 畫面在 AI 想棋時不凍住 */
+import { DIFFICULTY_PRESETS } from "./ai.js";
+import { createAiClient } from "./js/ai-client.js";
 import { dailyPuzzleKey, puzzlesForDate } from "./puzzles.js";
 import { mountViewKit } from "./view-kit.js";
 
@@ -72,7 +74,38 @@ const state = {
   sidePick: "w",
   newGameGen: 0,            // 擲骰那幾秒又按了一次新局 ⇒ 前一次作廢
   hintBusy: false,          // 提示正在算(先畫「想一下…」、下一個 tick 才算的那個空檔),防連按算兩次
+  aiError: "",              // v34:Worker 失敗 / 逾時 ⇒ 顯示錯誤 + 「重試 AI」,棋局不動
 };
+
+/* ═══ 🧊 v34 真 3D(2026-09-29,規格 co-spec-draft;board3d-kit 第四跑)═══
+   「3D 立體」= 棋盤底座、64 格、32 顆棋子、動物全在**同一個** WebGL 場景(js/chess3d.js);
+   「2D 平面」= 原本的 DOM 棋盤(#board),也是 WebGL 失敗時的退路。兩種畫面讀的是同一個 state.game ——
+   畫面各自只是投影,沒有第二份棋局。以前「3D」是 CSS rotateX 斜視的 DOM,這一版起 DOM 棋盤只畫平的。
+   ★ state.boardMode 是使用者的**偏好**(進存檔);實際畫哪個看 use3d()(WebGL 起不來 ⇒ 這次畫 2D,但偏好不改寫)。 */
+let chess3d = null;
+let glFailed = false;                  // 這台裝置這次開不了 3D(模組沒載到 / WebGL 不支援 / context lost)
+let lastSyncedFen = "";                // 上一次畫到 3D 場景的局面(判斷「剛走一手」要不要播動畫)
+let namesOn = true;
+const boardCanvasElement = document.querySelector("#boardCanvas");
+const GL_FALLBACK_TEXT = "這台裝置暫時無法顯示 3D，已切換為 2D 平面，棋局已保留。";
+const AI_FAIL_TEXT = "AI 暫時無法完成思考，棋局已保留。";
+const use3d = () => state.boardMode === "3d" && Boolean(chess3d) && !chess3d.lost && !glFailed;
+/* 📱 直向畫布的俯角下限(board3d-kit 坑 2):直向時盤寬被螢幕寬卡死,俯角 34° 格子長寬比只剩 0.56(0929 實測直向沉浸盤高 181px)。
+   畫布是直的 ⇒ 俯角至少 34° + (1 − 長寬比) × 40°(最多 +22°)。★ 只影響這台螢幕的畫面、不改寫存檔裡你選的角度;
+   滑桿與說明文字顯示的是**實際**相機角度(規格:視角顯示與實際相機一致),轉回橫向就回到你選的角度。 */
+const userPitch = () => tiltToPitch(clamp(state.cameraTilt, TILT_MIN, TILT_MAX));
+const portraitPitchFloor = () => (chess3d ? Math.min(88, 34 + clamp((1 - chess3d.aspect) * 40, 0, 22)) : 0);
+const effectivePitch = () => (use3d() ? Math.max(userPitch(), portraitPitchFloor()) : userPitch());
+const ai = createAiClient();
+/** 這一局的起點(一般局 = 標準開局;每日殘局 = 題目 FEN)—— Worker 從這裡完整重播棋譜 */
+const initialFen = () => (state.daily ? state.daily.puzzle.fen : new Chess().fen());
+const aiSnapshot = (type) => ({
+  type,
+  initialFen: initialFen(),
+  moves: getHistory().map((m) => ({ from: m.from, to: m.to, promotion: m.promotion ?? null })),
+  fen: state.game.fen(),
+  difficulty: state.difficulty,
+});
 
 const boardSquares = new Map();
 
@@ -90,25 +123,66 @@ const aiColor = () => (state.humanColor === "w" ? "b" : "w");
 const colorName = (c) => (c === "w" ? "白方" : "黑方");
 /** 你這一邊在「近端」的基準方位:執黑 = 棋盤轉 180°(🎯 重置視角也回這裡) */
 const baseRotation = () => (state.humanColor === "b" ? 180 : DEFAULT_CAMERA_ROTATION);
+/* v34:兩種動物宿主,對 app 的介面一樣 ——
+   3D 立體 ⇒ js/opponent3d.js(坐進同一個 3D 場景,跟棋盤同一個 renderer / 相機 / 遮擋);
+   2D 平面(含 WebGL 失敗退路)⇒ js/opponent.js(原本的透明小窗)。切畫面時 syncPetHost() 換手,同一局的「已經慶祝過」一起交接。 */
+let petVoice = null;
+let pet2d = null;
+let pet3d = null;
+let petModules = null;
 async function initPet() {
-  if (!petCanvasElement || pet) return;
+  if (!petCanvasElement || petModules) return;
   try {
     const [{ Opponent }, { createVoice }] = await Promise.all([import("./js/opponent.js"), import("./js/voice.js")]);
-    const voice = createVoice({ muted: () => false });   // 這站沒有 🔊 音效開關 ⇒ 只看 🐾 三段
-    pet = new Opponent({ canvas: petCanvasElement, wrap: document.querySelector(".scene-wrap"), board: boardElement, voice });
-    if (window.__chess) window.__chess.voice = voice;   // pet 走 __chess 的 getter(下面那行)
+    petModules = { Opponent };
+    petVoice = createVoice({ muted: () => false });   // 這站沒有 🔊 音效開關 ⇒ 只看 🐾 三段
+    if (window.__chess) window.__chess.voice = petVoice;
     const opts = document.querySelectorAll("#petRow .pet-opt");
-    const paint = () => opts.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.pet === pet.mode)));
-    opts.forEach((b) => b.addEventListener("click", () => { pet.setMode(b.dataset.pet); paint(); syncPet(); }));
+    const paint = () => opts.forEach((b) => b.setAttribute("aria-pressed", String(pet && b.dataset.pet === pet.mode)));
+    opts.forEach((b) => b.addEventListener("click", () => { if (!pet) return; pet.setMode(b.dataset.pet); paint(); syncPet(); }));
+    boardSceneElement.addEventListener("pointerdown", () => pet?.noteInput());
+    document.addEventListener("keydown", () => pet?.noteInput());
+    syncPetHost();
+    if (pet && state.game.isGameOver()) pet.endedFor = state.game;   // 開場讀到的自動存檔已經結束:別一坐下就慶祝
     paint();
-    boardSceneElement.addEventListener("pointerdown", () => pet.noteInput());
-    document.addEventListener("keydown", () => pet.noteInput());
-    if (state.game.isGameOver()) pet.endedFor = state.game;   // 開場讀到的自動存檔已經結束:別一坐下就慶祝
     syncPet();
   } catch (e) {
     pet = null;   // 沒有 three = 沒有動物(只留一行 warn,不炸遊戲)
     console.warn("🐾 動物對手沒載起來(離線第一次開 / 舊瀏覽器?)", e);
   }
+}
+/** 現在畫 3D 就讓 3D 場景那隻上場,畫 2D 就讓小窗那隻上場;下場的那隻收乾淨(不留幽靈 mesh、不跑 rAF) */
+async function syncPetHost() {
+  if (!petModules) return;
+  const want3d = use3d();
+  const prev = pet;
+  if (want3d) {
+    if (!pet3d) {
+      try {
+        const { Opponent3D } = await import("./js/opponent3d.js");
+        if (!use3d() || !chess3d) return;
+        pet3d = new Opponent3D(chess3d.board, petVoice);
+      } catch (e) { console.warn("🐾 3D 動物沒載起來", e); return; }
+    }
+    pet = pet3d;
+    if (pet2d) { pet2d.figs.setVisible(false); pet2d._stop(); petCanvasElement.hidden = true; }
+  } else {
+    if (!pet2d) {
+      /* 小窗版也要 WebGL:這台裝置根本開不了 WebGL(3D 退路的那種情況)⇒ 沒有動物,棋照下(不讓建構子的錯變成 pageerror) */
+      try { pet2d = new petModules.Opponent({ canvas: petCanvasElement, wrap: document.querySelector(".scene-wrap"), board: boardElement, voice: petVoice }); }
+      catch (e) { console.warn("🐾 這台裝置開不了 WebGL,動物先不出場", e); pet = null; syncPet(); return; }
+    }
+    pet = pet2d;
+    if (pet3d) pet3d.figs.setVisible(false);
+  }
+  if (prev && prev !== pet) {
+    pet.endedFor = prev.endedFor;           // 同一局結束的慶祝不因換畫面重播
+    pet.mode = prev.mode;
+    prev.cancel();
+    pet.kind = null;                        // 強制重坐 ⇒ 這一邊的姿勢 / 可見性從頭套一次
+  }
+  syncPet();
+  if (pet === pet2d) pet2d._applyVisible();
 }
 /** 每次 render 對一次:誰坐、等不等你、名牌、一局結束的反應(一局一次) */
 function syncPet() {
@@ -160,18 +234,25 @@ function continuousRotation(target) {
 }
 
 function applyBoardView() {
-  /* v27 fit-play 直向:棋盤被寬度卡住,俯角越大投影越扁 ⇒ 沉浸/直向時把俯角上限壓到 40°(只影響畫面,不動 state/存檔;
-     實測 390 寬:52° 投影高 192px、44° 226px、40° ~280px) */
-  const fitPortrait = fitPlayActive() && window.innerHeight > window.innerWidth;
-  const effectiveTilt = state.boardMode === "3d" ? Math.min(clamp(state.cameraTilt, TILT_MIN, TILT_MAX), fitPortrait ? 40 : TILT_MAX) : 0;
   const normalizedRotation = normalizeRotation(state.cameraRotation);
+  const gl = use3d();
 
-  boardElement.classList.toggle("three-d", state.boardMode === "3d");
-  boardElement.classList.toggle("two-d", state.boardMode === "2d");
+  document.body.classList.toggle("gl-3d", gl);
+  if (boardCanvasElement) boardCanvasElement.hidden = !gl;
+  if (chess3d) {
+    chess3d.setActive(gl);
+    /* v34 真 3D:相機角度 = state(唯一真相);pitch = 90 − tilt(舊存檔的 tilt 語義不變,56 ⇒ 俯視 34°) */
+    if (gl) chess3d.setCamera(normalizedRotation, effectivePitch());
+  }
+  /* DOM 棋盤(2D 平面 / 退路)一律平放:不再用 CSS rotateX 假裝 3D —— 那一條「3D」在 v34 由 WebGL 場景取代 */
+  boardElement.classList.toggle("three-d", false);
+  boardElement.classList.toggle("two-d", true);
   boardSceneElement.classList.toggle("is-dragging", Boolean(state.dragState));
-  if (pet) { pet.dragging = Boolean(state.dragState); if (!state.dragState) pet.dirty = true; }   // 🐾 拖曳中小窗不量版面,放手才量
-  boardElement.style.setProperty("--board-rotate-x", `${effectiveTilt}deg`);
+  if (boardCanvasElement) boardCanvasElement.classList.toggle("is-dragging", Boolean(state.dragState));
+  if (pet && pet === pet2d) { pet.dragging = Boolean(state.dragState); if (!state.dragState) pet.dirty = true; }   // 🐾 拖曳中小窗不量版面,放手才量
+  boardElement.style.setProperty("--board-rotate-x", "0deg");
   boardElement.style.setProperty("--board-rotate-z", `${continuousRotation(normalizedRotation)}deg`);
+  if (gl) return;
   /* v29:拖曳中**不量**。v27 在這裡同步跑 fitBoard(300 個 getBoundingClientRect × 5 輪 + 兩個 setTimeout),
      而 pointermove 每一下都經過這裡 ⇒ 沉浸/橫向時 30 下 pointermove 要 2.6~3.0 秒(直向沒開 fit-play 只要 2ms)
      —— 使用者「LAG 延遲很嚴重,特別是全螢幕後,棋盤轉動很困難」就是它。放手(finishBoardDrag)才量一次。 */
@@ -197,7 +278,8 @@ function fitPlayActive() {
 function fitBoard() {
   const wrap = document.querySelector(".scene-wrap");
   if (!wrap || !boardElement || !boardSceneElement) return;
-  if (!fitPlayActive()) {
+  if (use3d()) chess3d.resize();         // 3D:畫布吃滿 .scene-wrap,取景交給 board3d.fitCamera(不量 DOM)
+  if (!fitPlayActive() || use3d()) {
     fitBoard.lastKey = "";
     boardElement.style.removeProperty("--fit-board-w");
     boardSceneElement.style.removeProperty("--fit-shift-x");
@@ -281,18 +363,22 @@ function syncFitPlay() {
 
 function syncViewControls() {
   const normalizedRotation = Math.round(normalizeRotation(state.cameraRotation)) % 360;
-  const pitch = Math.round(tiltToPitch(clamp(state.cameraTilt, TILT_MIN, TILT_MAX)));
+  const pitch = Math.round(effectivePitch());
+  const lifted = use3d() && effectivePitch() > userPitch() + 0.5;
 
   displayModeSelectElement.value = state.boardMode;
   /* 0920 view-kit:滑桿/預設鈕由 view-kit 自己畫,這裡只通知它「相機變了」(拖曳、切 2D/3D、讀檔都走這條) */
   for (const cb of viewChangeListeners) { try { cb(); } catch (error) { console.error(error); } }
   if (viewKit) {
-    const is3d = state.boardMode === "3d";
+    const is3d = use3d();
     for (const el of viewKit.el.querySelectorAll('[data-vk-range="pitch"], [data-vk-view]')) el.disabled = !is3d;
   }
-  viewHintElement.textContent = state.boardMode === "3d"
+  viewHintElement.textContent = use3d()
     ? `目前為 3D 模式，可拖曳棋盤做 360 度旋轉。水平 ${normalizedRotation}°，俯視角度 ${pitch}°。`
-    : `目前為 2D 模式，可 360 度旋轉棋盤方向；切回 3D 時會保留原本立體角度。`;
+      + (lifted ? `（直向螢幕自動抬高到 ${pitch}°，格子才不會被壓扁；轉橫向會回到你選的 ${Math.round(userPitch())}°。）` : "")
+    : state.boardMode === "3d" && glFailed
+      ? GL_FALLBACK_TEXT
+      : `目前為 2D 模式，可 360 度旋轉棋盤方向；切回 3D 時會保留原本立體角度。`;
 }
 
 function updateBoardView({
@@ -325,8 +411,8 @@ function isViewingHistory() {
   return getDisplayPly() < getHistory().length;
 }
 
-function buildGameFromMoves(moves = []) {
-  const game = new Chess();
+function buildGameFromMoves(moves = [], startFen = undefined) {
+  const game = startFen ? new Chess(startFen) : new Chess();
 
   for (const move of moves) {
     game.move({
@@ -347,7 +433,8 @@ function getDisplayedGame() {
     return state.game;
   }
 
-  return buildGameFromMoves(history.slice(0, ply));
+  /* v34:從**這一局的起點**重播 —— 以前一律 new Chess(),每日殘局(自訂 FEN 起手)回看時畫出的是標準開局走那幾手的樣子 */
+  return buildGameFromMoves(history.slice(0, ply), initialFen());
 }
 
 function getLastMove(game = state.game) {
@@ -400,16 +487,24 @@ function showHint() {
   state.hintBusy = true;
   setMessage("💡 想一下…", 30000);
   render();
-  window.requestAnimationFrame(() => window.setTimeout(() => {
+  /* v34:提示在 Worker 裡算(ai-worker.js → 同一支 getHintMove:固定高手深度、零隨機、吃子要多賺半個兵才建議),
+     3D 畫面不凍住。回來時局面變了 / 被新世代作廢(r = null)就丟掉。 */
+  ai.request(aiSnapshot("hint")).then((r) => {
     state.hintBusy = false;
-    if (state.aiThinking || isViewingHistory() || state.game.fen() !== fen) return;   // 等的那一瞬局面變了,作廢
-    let best = null;
-    try {
-      /* v24:提示走專用的 getHintMove —— 固定高手深度、零隨機、吃子要比安靜手多賺半個兵才建議
-         (以前借「當前難度」的隨機候選桶:選輕鬆時提示=深度 1+52% 隨機;而且同分偏好吃子 ⇒ 常叫人做等價交換)。 */
-      best = getHintMove(state.game);
-    } catch (error) {
-      console.error("[hint] getHintMove threw:", error);
+    if (!r) {                                                                        // 悔棋 / 新局 / 讀檔:作廢
+      if (state.messageOverride === "💡 想一下…") { state.messageOverride = ""; render(); }
+      return;
+    }
+    if (state.aiThinking || isViewingHistory() || state.game.fen() !== fen || r.fen !== fen) return;   // 等的那一瞬局面變了,作廢
+    if (!r.ok) {
+      console.error("[hint] worker failed:", r.error);
+      setMessage("💡 這一手算不出來,先自己走走看。");
+      render();
+      return;
+    }
+    const best = r.move;
+    const legal = best && state.game.moves({ square: best.from, verbose: true }).some((m) => m.to === best.to);
+    if (best && !legal) {
       setMessage("💡 這一手算不出來,先自己走走看。");
       render();
       return;
@@ -431,7 +526,7 @@ function showHint() {
     }
     state.hint = { fen, from: best.from, to: best.to, recap };
     applyHintSelection(state.hint);
-  }, 0));
+  });
 }
 
 /* 提示 = 幫你把那顆棋選起來 + 把要去的格子標成紫色。
@@ -456,6 +551,8 @@ function applyHintSelection(hint) {
   render();
 }
 
+/* v34:局面換了(悔棋 / 新局 / 讀檔 / 換題 / 續玩 / 改難度 —— 這幾處本來就都叫這支)⇒ ai.bump() 讓在途的 AI 與提示全部作廢,
+   晚到的回覆一律丟(ai-client 的世代守門);在算的 Worker 直接收掉,下一手不必排在舊搜尋後面。 */
 function cancelAiThink() {
   if (state.aiTimerId) {
     window.clearTimeout(state.aiTimerId);
@@ -463,6 +560,9 @@ function cancelAiThink() {
 
   state.aiTimerId = 0;
   state.aiThinking = false;
+  state.hintBusy = false;
+  state.aiError = "";
+  ai.bump();
   if (pet) pet.cancel();   // 🐾 悔棋 / 重開:收掉手托腮
 }
 
@@ -756,6 +856,80 @@ function renderBoard() {
 
       pieceElement.classList.toggle("glimmer", lastMove?.to === squareName);
     }
+  }
+}
+
+/* 🧊 v34:把「現在畫面上該有的局面」交給 3D 場景。跟 renderBoard() 讀同一批資料(getDisplayedGame / 選取 / 合法格 / 提示),
+   所以 2D 與 3D 在結構上不可能各畫各的。動畫只在「上一次畫的局面 → 剛好走了這一手」時播;回看、悔棋、讀檔一律直接定位。 */
+function render3d() {
+  if (!chess3d || chess3d.lost) return;
+  const displayGame = getDisplayedGame();
+  const fen = displayGame.fen();
+  const lastMove = getLastMove(displayGame);
+  const atLatest = !isViewingHistory();
+  const activeHint = getActiveHint();
+  const animate = lastMove && lastMove.before === lastSyncedFen && lastMove.after === fen && fen !== lastSyncedFen ? lastMove : null;
+  chess3d.sync({
+    board: displayGame.board(),
+    animate,
+    selected: atLatest ? state.selectedSquare : null,
+    legal: atLatest ? state.legalTargets : [],
+    last: lastMove ? { from: lastMove.from, to: lastMove.to } : null,
+    check: displayGame.isCheck() ? findKingSquare(displayGame, displayGame.turn()) : null,
+    hint: atLatest && activeHint ? activeHint.to : null,
+  });
+  lastSyncedFen = fen;
+}
+
+/* 🧊 開 3D:動態載入(three CDN 沒到 / 不支援 WebGL / 模組壞掉 ⇒ 退回 2D,棋局不動、偏好不改寫) */
+async function initGL() {
+  if (!boardCanvasElement || chess3d) return;
+  try {
+    if (!globalThis.THREE) throw new Error("three.js 沒有載入");
+    const { Chess3D } = await import("./js/chess3d.js");
+    chess3d = new Chess3D(boardCanvasElement, {
+      onTap: (sq) => { if (sq) handleSquareClick(sq); },
+      onInput: () => pet?.noteInput(),
+      onResize: () => { applyBoardView(); syncViewControls(); },   // 直 ↔ 橫:俯角下限跟著變,滑桿跟著顯示實際角度
+      onDragStart: () => {
+        state.dragState = { startRotation: state.cameraRotation, startTilt: state.cameraTilt, moved: false };
+      },
+      onDragMove: ({ dx, dy, angle }) => {
+        if (!state.dragState) return;
+        state.dragState.moved = true;
+        /* 跟 2D 同一套手感(v21 / v29 使用者拍板):離中心夠遠用轉盤角度差(抓哪邊哪邊跟手),太靠近中心退回 0.12°/px;俯仰 0.05°/px */
+        const rotation = angle != null ? state.dragState.startRotation + angle : state.dragState.startRotation - dx * 0.12;
+        updateBoardView({ cameraRotation: rotation, cameraTilt: state.dragState.startTilt - dy * 0.05 });
+      },
+      onDragEnd: (moved) => {
+        state.dragState = null;
+        applyBoardView();
+        if (moved) { saveAuto(); renderStatus(); }
+      },
+      onContextLost: () => {
+        glFailed = true;
+        setMessage(GL_FALLBACK_TEXT, 8000);
+        render();
+        syncPetHost();
+      },
+    });
+    boardCanvasElement.addEventListener("webglcontextrestored", () => {
+      /* 恢復了:依權威棋局重建(不重開一局);使用者現在選的是 3D 就直接回 3D */
+      try { chess3d.dispose(); } catch { /* 已壞 */ }
+      if (pet3d) { try { pet3d.dispose(); } catch { /* 已壞 */ } pet3d = null; }
+      chess3d = null; glFailed = false; lastSyncedFen = "";
+      initGL();
+    }, { once: true });
+    chess3d.setNames(namesOn);
+    lastSyncedFen = "";
+    render();
+    syncPetHost();
+  } catch (error) {
+    console.warn("🧊 3D 沒開起來,改用 2D 平面:", error);
+    chess3d = null;
+    glFailed = true;
+    if (state.boardMode === "3d") setMessage(GL_FALLBACK_TEXT, 8000);
+    render();
   }
 }
 
@@ -1058,6 +1232,8 @@ function renderControls() {
   latestMoveButtonElement.disabled = historyLength === 0 || !viewingHistory;
   continueFromHereButtonElement.disabled = !viewingHistory;
   jumpStartButtonElement.disabled = historyLength === 0;
+  const retry = document.querySelector("#retryAiButton");
+  if (retry) retry.hidden = !state.aiError;
 }
 
 function render() {
@@ -1067,6 +1243,7 @@ function render() {
     try { if (window.psDone) window.psDone(); } catch (e) { /* 統計是配菜 */ }
   }
   renderBoard();
+  render3d();
   applyBoardView();
   renderStatus();
   renderHistory();
@@ -1153,26 +1330,58 @@ function maybeRunAiMove() {
   render();
   if (pet) pet.think();   // 🐾 手托腮、頭歪(人聲每三手一次)
 
-  state.aiTimerId = window.setTimeout(() => {
-    const preset = DIFFICULTY_PRESETS[state.difficulty];
-    const bestMove = getBestMove(state.game, preset);
-    const victim = bestMove ? state.game.get(bestMove.to) : null;   // 🐾
-
-    if (bestMove) {
+  /* v34:搜尋在 Worker(ai-worker.js,同一支 getBestMove、同樣深度 / 隨機比率);主執行緒只等。
+     思考延遲照舊:至少 thinkTime 毫秒才落子(Worker 算得比這快也等滿,孩子才看得到牠在想)。
+     落子前四道驗收:世代(ai-client 已擋)、局面、輪次、合法 —— 任何一道不過就不落。 */
+  const fen = state.game.fen();
+  const gen = ai.generation;
+  const minWait = new Promise((resolve) => { state.aiTimerId = window.setTimeout(resolve, DIFFICULTY_PRESETS[state.difficulty].thinkTime); });
+  Promise.all([ai.request(aiSnapshot("ai")), minWait]).then(([r]) => {
+    if (!r || gen !== ai.generation) return;                       // 被悔棋 / 新局 / 讀檔作廢
+    state.aiTimerId = 0;
+    if (state.game.fen() !== fen || r.fen !== fen || state.game.turn() !== aiColor()) { state.aiThinking = false; render(); return; }
+    if (!r.ok) {
+      console.error("[ai] worker failed:", r.error);
+      state.aiThinking = false;
+      state.aiError = r.error || "failed";
+      if (pet) pet.cancel();
+      setMessage(AI_FAIL_TEXT, 600000);
+      render();
+      return;
+    }
+    const bestMove = r.move;
+    const legal = bestMove && state.game.moves({ square: bestMove.from, verbose: true })
+      .some((m) => m.to === bestMove.to && (!m.promotion || m.promotion === (bestMove.promotion ?? "q")));
+    const victim = legal ? state.game.get(bestMove.to) : null;   // 🐾
+    if (legal) {
       state.game.move({
         from: bestMove.from,
         to: bestMove.to,
         promotion: bestMove.promotion ?? "q",
       });
+    } else if (bestMove) {
+      console.error("[ai] worker move is not legal here:", bestMove);
+      state.aiThinking = false;
+      state.aiError = "illegal";
+      setMessage(AI_FAIL_TEXT, 600000);
+      render();
+      return;
     }
 
-    state.aiTimerId = 0;
     state.aiThinking = false;
     state.displayPly = null;
     saveAuto();
     render();
     petAfterAiMove(Boolean(victim));   // 🐾
-  }, DIFFICULTY_PRESETS[state.difficulty].thinkTime);
+  });
+}
+
+/** 「重試 AI」:把壞掉 / 卡住的 Worker 收掉,重派這一手 */
+function retryAi() {
+  state.aiError = "";
+  state.messageOverride = "";
+  ai.reset();
+  maybeRunAiMove();
 }
 
 function undoRound() {
@@ -1624,6 +1833,7 @@ function registerEvents() {
      (Number.isInteger(event) 是 false 所以剛好沒壞——但那是巧合,不留這種接線)。 */
   document.querySelector("#dailyButton")?.addEventListener("click", () => startDailyGame());
   undoButtonElement.addEventListener("click", undoRound);
+  document.querySelector("#retryAiButton")?.addEventListener("click", retryAi);
   hintButtonElement.addEventListener("click", showHint);
 
   // 🏷️ 棋名牌開關(v21):預設開(看不懂棋子長相是新手最大的卡點),關掉記在 localStorage。
@@ -1631,10 +1841,10 @@ function registerEvents() {
   const PIECE_NAMES_KEY = "3d-chess-co.pieceNames";
   const pieceNamesButtonElement = document.querySelector("#pieceNamesButton");
   if (pieceNamesButtonElement) {
-    let namesOn = true;
     try { namesOn = localStorage.getItem(PIECE_NAMES_KEY) !== "0"; } catch { /* 私密模式照玩 */ }
     const paintNames = () => {
       boardElement.classList.toggle("hide-names", !namesOn);
+      chess3d?.setNames(namesOn);   // 🧊 3D 名牌(Sprite)同一個開關
       pieceNamesButtonElement.textContent = namesOn ? "🏷️ 棋名:開" : "🏷️ 棋名:關";
       pieceNamesButtonElement.setAttribute("aria-pressed", namesOn ? "true" : "false");
     };
@@ -1716,7 +1926,9 @@ function registerEvents() {
       boardMode: displayModeSelectElement.value,
       persist: true,
     });
-    renderStatus();
+    lastSyncedFen = "";   // 換畫面:直接定位,不補播動畫
+    render();
+    syncPetHost();         // 🐾 3D 場景那隻 ↔ 小窗那隻換手
   });
 
   /* 🎥 0920 六站視角工具列統一(view-kit.js 複製自 board3d-kit/assets,不要改複本):
@@ -1729,7 +1941,7 @@ function registerEvents() {
     viewKit = mountViewKit(viewKitMountElement, {
       get: () => ({
         yaw: normalizeRotation(state.cameraRotation),
-        pitch: tiltToPitch(clamp(state.cameraTilt, TILT_MIN, TILT_MAX)),
+        pitch: effectivePitch(),   // v34:滑桿顯示實際相機角度(直向有下限)
       }),
       set: ({ yaw, pitch }) => {
         updateBoardView({ cameraRotation: yaw, cameraTilt: pitchToTilt(pitch) });
@@ -1787,5 +1999,9 @@ function boot() {
 boot();
 
 // 測試掛勾(驗收腳本用;艦隊慣例)——真人操作不經過它
-window.__chess = { state, topFace: (el) => import("./js/dice-toss.js").then((m) => m.topFace(el)), startDailyGame, whiteMoveCount, handleSquareClick, startNewGame, get pet() { return pet; } };
-initPet();   // 🐾 最後才載(dynamic import;three CDN 沒到就沒動物)
+window.__chess = {
+  state, topFace: (el) => import("./js/dice-toss.js").then((m) => m.topFace(el)), startDailyGame, whiteMoveCount, handleSquareClick, startNewGame,
+  get pet() { return pet; }, get scene() { return chess3d; }, ai, use3d, retryAi,
+  get glFailed() { return glFailed; },
+};
+initGL().then(() => initPet());   // 🧊 先開 3D 場景,🐾 再決定動物坐哪一種宿主(dynamic import;three CDN 沒到就 2D + 沒動物)   // 🐾 最後才載(dynamic import;three CDN 沒到就沒動物)

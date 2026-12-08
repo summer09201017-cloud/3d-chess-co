@@ -58,7 +58,7 @@ async function snapshot(page) {
 /* 棋盤是 3D transform 過的元素,用 getBoundingClientRect 量投影後的框(前後同一 viewport 比,公平)。 */
 async function boardBox(page) {
   return page.evaluate(() => {
-    const r = document.querySelector("#board").getBoundingClientRect();
+    const r = window.__chess && window.__chess.use3d && window.__chess.use3d() ? window.__chess.scene.boardScreenBox() : document.querySelector("#board").getBoundingClientRect();   // v33:3D 量盤框投影
     return { width: r.width, height: r.height, top: r.top };
   });
 }

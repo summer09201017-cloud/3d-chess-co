@@ -1064,3 +1064,30 @@ body.fit-play:not(.panels-open).tools-folded .status-text { font-size: 12px; lin
 /* 🎲 執子列(0929):四顆排 2×2(一列四顆在手機上字會擠成兩行) */
 .pet-field .side-opts { display: grid; grid-template-columns: 1fr 1fr; }
 .pet-field .side-opt { min-height: 44px; }
+
+/* ══════════ 🧊 v34 真 3D(2026-09-29,js/chess3d.js)══════════
+   body.gl-3d = 這次真的在畫 WebGL(app.js use3d()):畫布吃滿 .scene-wrap,取景交給 board3d.fitCamera(盤角落在 ±0.96/±0.90);
+   DOM 棋盤與動物小窗藏起來(動物坐進同一個 3D 場景)。WebGL 起不來 ⇒ 沒有 gl-3d,原本的 2D 棋盤照常顯示。 */
+.board-canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; cursor: grab; outline: none; }
+.board-canvas.is-dragging { cursor: grabbing; }
+.board-canvas[hidden] { display: none; }
+body.gl-3d .board-scene { display: none !important; }   /* fit-play 那條 display:grid 權重較高,不加 !important 會把 DOM 棋盤叫回來疊在畫布下面(0929 橫向截圖) */
+body.gl-3d .pet-canvas { display: none !important; }
+body.gl-3d .scene-wrap { padding: 0; min-height: 0; height: clamp(380px, 74vh, 820px); }
+body.gl-3d.pet-on:not(.fit-play) .scene-wrap { padding-top: 0; }
+@media (max-width: 720px) {
+  body.gl-3d .scene-wrap { height: min(128vw, 72vh); min-height: 340px; padding: 0; }
+  body.gl-3d.pet-on:not(.fit-play) .scene-wrap { padding-top: 0; }
+}
+body.gl-3d.fit-play:not(.panels-open) .scene-wrap { height: 100%; min-height: 0; padding: 0; display: block; }
+body.gl-3d.menu-folded .scene-wrap { height: clamp(380px, 82vh, 900px); }
+.retry-ai { border-color: rgba(249, 115, 115, 0.7) !important; }
+/* 手機收起選單:畫布高度不跟著拉到 82vh —— 直向畫布更瘦長會讓俯角下限再抬高、近端透視放大變少,盤寬反而少 1px(check-fold 抓到);
+   手機收起的好處是棋盤「往上移」到眼前,大小維持 */
+@media (max-width: 720px) {
+  body.gl-3d.menu-folded .scene-wrap { height: min(128vw, 72vh); }
+}
+
+/* v34:滿版(⛶ 或手機橫向)時把狀態卡裡的「按讚・留言」收起來 —— 10/13 加進來後它把狀態卡撐到 1068px 高,
+   整頁一屏的版面被撐破(check-fit ④ 紅);按「☰ 選單」回一般版面就看得到,開始畫面那一份不受影響 */
+body.fit-play:not(.panels-open) #hfpc-feedback { display: none; }
